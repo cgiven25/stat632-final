@@ -31,7 +31,7 @@ library(lubridate)
 library(car)
 library(broom)
 
-flights <- read_csv("./flights_sample.csv")
+flights <- read_csv("flights_sample.csv")
 
 # Inspect the data
 dim(flights)
@@ -179,7 +179,7 @@ flights %>%
     .groups = "drop"
   )
 #missing values were only recorded for flights that arrived at least 15 mins late
-#flights that do not meet this threshold have missing vlaues for all 5 variables
+#flights that do not meet this threshold have missing values for all 5 variables
 
 flights %>%
   count(
@@ -199,7 +199,7 @@ missing_summary <- flights %>%
     values_to = "missing"
   ) %>%
   mutate(
-    percent_missing = round(missing / nrow(flights_top5) * 100, 2)
+    percent_missing = round(missing / nrow(flights) * 100, 2)
   ) %>%
   arrange(desc(percent_missing))
 
@@ -286,7 +286,7 @@ flights <- flights %>%
 
     # Departure period
     dep_period = case_when(
-      dep_hour >= 0 & dep_hour < 8 ~ "Early Morning",
+      dep_hour >= 0 & dep_hour < 6 ~ "Early Morning",
       dep_hour >= 6 & dep_hour < 12 ~ "Morning",
       dep_hour >= 12 & dep_hour < 18 ~ "Afternoon",
       dep_hour >= 18 & dep_hour < 24 ~ "Evening",
@@ -330,7 +330,7 @@ Validate final dataset
 
 # Check missing values
 missing_summary <- flights_top5 %>%
-  summarise(across(everything(),
+  dplyr::summarise(across(everything(),
                    ~ sum(is.na(.)))) %>%
   pivot_longer(
     everything(),
@@ -358,7 +358,7 @@ range(flights_top5$flight_date, na.rm = TRUE)
 
 # Check cancellations and diversions
 flights_top5 %>%
-  summarise(
+  dplyr::summarise(
     cancellation_rate = mean(cancelled == 1, na.rm = TRUE),
     diversion_rate = mean(diverted == 1, na.rm = TRUE)
   )
@@ -379,7 +379,7 @@ flights_model <- flights_top5 %>%
   filter(
     !is.na(dep_delay),
     !is.na(arr_delay)
-  )
+  ) 
 
 flights_model <- flights_model %>%
   filter(
@@ -445,7 +445,7 @@ flight_reg <- flights_model %>%
     origin_state = factor(origin_state),
     dest_state = factor(dest_state),
     dep_period = factor(dep_period)
-  )
+  )  %>% filter(arr_delay > 0 & dep_delay > 0)
 
 # Check structure
 glimpse(flight_reg)
@@ -467,6 +467,7 @@ flight_reg <- flight_reg %>%
     season = relevel(season, ref = "Winter"),
     dep_period = relevel(dep_period, ref = "Early Morning")
   )
+
 ```
 
 Fit the multiple regression
@@ -488,24 +489,28 @@ flight_mlr_airline <- manova(
 summary(flight_mlr_airline, test = "Pillai")
 
 #Compare the four tests:
-#Ho: The predictor has no effect on either response
-#Ha: The predictor has an effect on at least one response
+#Ho: The predictor is not associated with either response
+#Ha: The predictor is associated with at least one response
 
+
+#these manova tests jointly check the regression coefficient with each predictor across both response variables
 # Pillai's Trace
-summary(flight_mlr, test = "Pillai")
+summary(flight_mlr_airline, test = "Pillai")
 
 # Wilks' Lambda
-summary(flight_mlr, test = "Wilks")
+summary(flight_mlr_airline, test = "Wilks")
 
 # Hotelling-Lawley Trace
-summary(flight_mlr, test = "Hotelling-Lawley")
+summary(flight_mlr_airline, test = "Hotelling-Lawley")
 
 # Roy's Largest Root
-summary(flight_mlr, test = "Roy")
+summary(flight_mlr_airline, test = "Roy")
 ```
 Combine results across tests to see which predictors are strongest association
 ```{r}
 # Extract MANOVA results
+#trying to rank the predictors based on the strength of their multivariate associations with departure and arrival delays
+#direction of ranking is based on the test statistic
 pillai_results <- summary(
   flight_mlr_airline,
   test = "Pillai"
@@ -584,7 +589,7 @@ combined_ranking
 ```
 
 Across the four tests, departure period is the predictor with the highest
-association to departure delay. 
+association with joint arrival and departure delay outcomes. 
 Findings:
 1. Departure period has the strongest association.
 
@@ -595,13 +600,12 @@ to explaining differences in arrival and departure delays.
 2. Airline differences are important.
 
 The Pillai's Trace of 0.00735 suggests that the five airlines have different 
-combined delay patterns, even after considering the other predictors in your model.
+combined delay patterns.
 
 3. Geographic location matters.
 
 Both origin state and destination state are statistically significant. This 
-suggests that where flights originate and where they land are associated with 
-their delay patterns.
+suggests that where flights originate and where they land are associated with their joint arrival and delay patterns.
 
 4. Airport busyness has relatively small associations.
 
@@ -613,5 +617,108 @@ Evaluate the coefficients:
 ```{r}
 coef(flight_mlr_airline)
 ```
+Airline (United Airlines): Holding all other predictors constant, United Airlines has an estimated mean arrival delay that is 8.76 minutes shorter and an estimated mean departure delay that is 9.61 minutes shorter than American Airlines.
 
+Season (Summer): Holding all other predictors constant, flights scheduled during summer have estimated mean arrival and departure delays that are 8.28 and 6.50 minutes longer, respectively, compared to flights scheduled during winter.
+
+Departure period (Evening): Holding all other predictors constant, flights scheduled in the evening have estimated mean arrival and departure delays that are 19.27 and 19.35 minutes longer, respectively, compared to flights scheduled in the early morning.
+
+Distance: For every additional 1,000 miles of flight distance, the estimated mean arrival delay decreases by approximately 1.55 minutes, while the estimated mean departure delay increases by approximately 0.11 minutes, holding all other predictors constant.
+
+Destination busyness: For a one-percentage-point increase in destination airport busyness, the estimated mean arrival and departure delays increase by approximately 1.83 and 1.51 minutes, respectively, holding all other predictors constant.
+
+#Difference in means test(One-way MANOVA)
+```{r}
+#H0: Mean vectors for all 5 airlines are the same
+#Ha: At least one mean vector differs
+airline_manova <- manova(
+  cbind(arr_delay, dep_delay) ~ airline,
+  data = flight_reg
+)
+
+summary(airline_manova, test = "Pillai")
+```
+Since the p-value is less than the 5% significance level, we reject the null hypothesis. There is sufficient evidence to conclude that the five airlines do not all have the same joint mean departure and arrival delays.
+However, the relatively small Pillai's Trace value sugegsts limited multivariate separation among the airlines, despite the highly significant p-value. This could partly be attributed to our large sample size. 
+
+
+Pairwise multivariate mean comparisons
+```{r}
+#Using the pairwise two-sample Hotelling's T2 tests
+#For each pair of airlines i and j
+#H0: mui = muj
+#Ha: mui != muj
+
+airlines <- levels(flight_reg$airline)
+
+airline_pairs <- combn(airlines, 2, simplify = FALSE)
+
+airline_pairs
+
+#conducting Hotelling's T2 tests 
+airlines <- levels(flight_reg$airline)
+
+airline_pairs <- combn(airlines, 2, simplify = FALSE)
+
+pairwise_results <- map_dfr(airline_pairs, function(pair) {
+
+  group1 <- flight_reg %>%
+    filter(airline == pair[1]) %>%
+    select(arr_delay, dep_delay)
+
+  group2 <- flight_reg %>%
+    filter(airline == pair[2]) %>%
+    select(arr_delay, dep_delay)
+
+  result <- hotelling.test(group1, group2)
+
+  tibble(
+    Airline1 = pair[1],
+    Airline2 = pair[2],
+    T2 = result$stats$statistic,
+    p_value = result$pval
+  )
+})
+
+pairwise_results
+
+#adjusting the p-values using Holm's correction
+#conducting 10 separate hypothesis tests increases the risk of Type I error.
+pairwise_results <- pairwise_results %>%
+  mutate(
+    adjusted_p = p.adjust(p_value, method = "holm"),
+    significant = adjusted_p < 0.05
+  )
+
+pairwise_results
+```
+
+
+After rejecting the overall null hypothesis in the one-way MANOVA, pairwise Hotelling's T2 tests were conducted to assess differences in the mean vectors of arrival and departure delays between airlines. After applying Holm's correction for multiple comparisons, all ten pairwise comparisons remained statistically significant at the 5% significance level. Therefore, there is sufficient statistical evidence that the joint mean arrival and departure delays differ between every pair of the five airlines considered in this study.
+
+Assessing assumptions underlying our tests
+```{r}
+#Multivariate normality
+#do arrival and departure delays follow a bivariate normal distribution within each of the 5 airlines?
+flight_reg %>%
+  pivot_longer(
+    cols = c(arr_delay, dep_delay),
+    names_to = "Delay_Type",
+    values_to = "Delay"
+  ) %>%
+  ggplot(aes(x = Delay)) +
+  geom_histogram(binwidth = 5) +
+  facet_grid(airline ~ Delay_Type, scales = "free_y") +
+  coord_cartesian(xlim = c(-60, 200)) +
+  theme_minimal()
+
+flight_reg %>%
+  group_by(airline) %>%
+  dplyr::summarise(
+    arr_skewness = e1071::skewness(arr_delay),
+    dep_skewness = e1071::skewness(dep_delay),
+    arr_kurtosis = e1071::kurtosis(arr_delay),
+    dep_kurtosis = e1071::kurtosis(dep_delay)
+  )
+```
 
