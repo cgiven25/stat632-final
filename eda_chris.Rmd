@@ -1,0 +1,188 @@
+---
+title: "eda_chris"
+author: "Chris Given"
+date: "2026-11-30"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(ggplot2)
+```
+
+## Research Question
+Do the top 5 US airlines differ in their joint departure and arrival delays? If so, what drives this difference?
+
+## Load in the data
+```{r load_data}
+# some of these may be useful
+airlines <- read_csv("airlines.csv")
+airports <- read_csv("airports.csv")
+daily_airport_stats <- read_csv("daily_airport_stats.csv")
+
+# from the sample that was taken by the guy who organized this
+# we can take our own sample but it's in a Parquet and idk how to read that in yet
+flights.full <- read_csv("flights_sample.csv")
+```
+## Add predictors we think may matter but aren't in the data (and mutate data)
+
+Easier to do this before filtering anything out.
+```{r mutate}
+total.flights <- nrow(flights.full)
+
+# Calculate busyness score for both the departing airport and arriving airport
+departure.busyness <- flights.full %>%
+  count(origin, name = "departures") %>%
+  mutate(dep_busyness = departures / total.flights)
+
+arrival.busyness <- flights.full %>%
+  count(dest, name = "arrivals") %>%
+  mutate(arr_busyness = arrivals / total.flights)
+
+flights <- flights.full %>%
+  left_join(departure.busyness, by = "origin") %>%
+  left_join(arrival.busyness, by = "dest")
+
+# Convert month to season, departure/arrival times to time of day
+flights <- flights %>%
+  mutate(
+    # season
+    season = case_when(
+      month %in% c(12, 1, 2) ~ "Winter",
+      month %in% c(3, 4, 5) ~ "Spring",
+      month %in% c(6, 7, 8) ~ "Summer",
+      month %in% c(9, 10, 11) ~ "Fall",
+      TRUE ~ NA_character_
+    ),
+    season = factor(season),
+    
+    # time of day. using scheduled times, although I'm skeptical that it makes sense for arrival
+    #. too sleepy to be sure lol
+    dep_tod = case_when(
+      sched_dep_time <= 700 ~ "Early Morning", # very few flights before 6, so I'm doing 7
+      sched_dep_time <= 1100 ~ "Morning", # 7 AM to 11 AM
+      sched_dep_time <= 1700 ~ "Afternoon", # 11 AM to 5 PM
+      sched_dep_time <= 2000 ~ "Evening", # 5 PM to 8 PM
+      TRUE ~ "Late Night" # 8 PM to midnight
+    ),
+    arr_tod = case_when(
+      sched_arr_time <= 700 ~ "Early Morning", # very few flights before 6, so I'm doing 7
+      sched_arr_time <= 1100 ~ "Morning", # 7 AM to 11 AM
+      sched_arr_time <= 1700 ~ "Afternoon", # 11 AM to 5 PM
+      sched_arr_time <= 2000 ~ "Evening", # 5 PM to 8 PM
+      TRUE ~ "Late Night" # 8 PM to midnight
+    ),
+    dep_tod = factor(dep_tod),
+    arr_tod = factor(arr_tod)
+  )
+
+# other cleanup
+flights <- flights %>%
+  mutate(
+    origin_state = factor(origin_state),
+    dest_state = factor(dest_state),
+    day_of_week = factor(day_of_week),
+    airline = factor(airline)
+  )
+```
+
+## Isolate top 5 airlines
+```{r get_top5_airlines}
+airlines.top5 <- flights %>%
+  group_by(airline) %>%
+  tally() %>%
+  slice_max(n, n = 5)
+  
+flights <- flights %>%
+  filter(airline %in% airlines.top5$airline)
+```
+
+## Remove cancelled/diverted flights
+```{r remove_cancelled_diverted}
+# very few flights cancelled or diverted
+flights <- flights %>%
+  filter(cancelled == 0, diverted == 0)
+```
+
+Since the log-transform wasn't fruitful, I'm keeping the negative delays in.
+
+## Split the data set for evaluation
+```{r split}
+# 80-20 split
+train <- sample(nrow(flights), size = nrow(flights) * 0.8)
+test <- (1:nrow(flights))[-train]
+```
+
+## Isolate predictors and do MANOVA
+```{r}
+flights.model <- flights %>%
+  select(
+    arr_delay,
+    dep_delay,
+    airline,
+    distance,
+    arr_busyness,
+    dep_busyness,
+    season,
+    dep_tod,
+    arr_tod
+  )
+
+# test for airline effect
+flights.manova <- manova(
+  cbind(arr_delay, dep_delay) ~ airline,
+  data = flights.model,
+  subset = train
+)
+
+summary(flights.manova)
+coef(flights.manova)
+```
+
+## Evaluate model
+```{r}
+preds <- predict(flights.manova, newdata = flights.model[test, ])
+
+# this being a tibble is really annoying so I'm breaking it
+actual <- flights.model[test, ] %>% 
+  select(arr_delay, dep_delay) %>%
+  as.matrix(ncol = 2)
+
+abs.error <- abs(actual - preds)
+abs.error2 <- (abs(actual - preds))^2
+
+(mean.error <- apply(abs.error, 2, mean))
+(mse <- apply(abs.error2, 2, mean))
+```
+
+## Okay so how bad is it really
+```{r}
+# remove observations that have an error greater than one hundred
+abs.error.adjusted <- abs.error[abs.error[, 1] < 100 & abs.error[, 2] < 100, ]
+nrow(abs.error) - nrow(abs.error.adjusted) # removed 2728 observations
+apply(abs.error.adjusted, 2, mean) # reduction in about 7 mean minutes of error for both arr and dep
+# so like that's bad statistics but the graphs will be legible so do with that what you will
+
+# blue = arrival, red = departure
+hist(abs.error.adjusted[, 1], prob = T, ylim = c(0, 0.04), col = rgb(0, 0, 1, 0.3))
+hist(abs.error.adjusted[, 2], prob = T, add = T, col = rgb(1, 0, 0, 0.3))
+
+mean(flights$arr_delay)
+mean(flights$dep_delay)
+```
+
+It's not great. I'm just worried that the only thing we've gained from MANOVA is statistical evidence of a relationship that we can only discern because we have some 350k data points. If our model was good at predicting then we could bolster the effectively-zero p-values with evidence that the relationship that we've found is strong, and that it isn't just appearing because we have so much data. But testing this with new data doesn't seem to indicate that that's the case.
+
+Individual models:
+```{r}
+mmlr <- lm(cbind(arr_delay, dep_delay) ~ ., data = flights.model, subset = train)
+summary(mmlr)
+```
+
+Tiny $R^2$ indicates that our models are fitting poorly even on the training data. We've detected a difference in means just because we have so much data, and this difference is miniscule. Perhaps the assumptions in generating these p-values are so violated that the tests aren't reliable at all and the results can't be trusted - that's what the simulation study is for (which I will work on this weekend.)
+
+```{r}
+saveRDS(flights, "chris_flights.RDS")
+# readRDS("chris_flights.RDS") to read it back in
+```
