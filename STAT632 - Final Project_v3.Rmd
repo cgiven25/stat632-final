@@ -1,0 +1,609 @@
+---
+title: 'RMarkdown: STAT632 Final Project'
+author: 'Marisa Patel'
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+  toc: FALSE
+number_sections: TRUE
+---
+
+#updated research question:
+#Do major US airlines differ significantly in their joint departure and arrival delays. If so, what are the possible drivers of the delays
+
+#POSSIBLE PREDICTORS: 
+#busyness(no of flights departing from each airport)
+#origin state 
+#destination state 
+#distance traveled
+#scheduled departure time
+#season - does it affect time blocks?
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Upload Data
+```{r}
+library(tidyverse)
+library(lubridate)
+library(car)
+library(broom)
+
+flights <- read_csv("./flights_sample.csv")
+
+# Inspect the data
+dim(flights)
+names(flights)
+glimpse(flights)
+
+```
+
+Data Cleaning: Remove missing values
+```{r}
+# Examine dataset
+dim(flights)
+names(flights)
+glimpse(flights)
+
+#investigating missingness
+naniar::miss_var_summary(flights) #results suggest that missingness may be systematic rather than random
+
+flights |>
+  count(cancelled, is.na(cancellation_reason))
+#all non-cancelled flights have missing cancellation reasons
+#there are no cancelled flights with missing cancellation reasons
+#we can keep in case we want to investigate cancellation reasons
+
+flights |>
+  count(arr_del15, missing_carrier_delay = is.na(carrier_delay))
+#we actually have missing arrival-delay indicators and also have missing carrier delay values
+
+delay_vars <- c(
+  "carrier_delay",
+  "weather_delay",
+  "nas_delay",
+  "security_delay",
+  "late_aircraft_delay"
+)
+
+flights %>%
+  group_by(arr_del15) %>%
+  summarise(
+    across(
+      all_of(delay_vars),
+      ~ sum(is.na(.x))
+    ),
+    .groups = "drop"
+  )
+#missing values were only recorded for flights that arrived at least 15 mins late
+#flights that do not meet this threshold have missing values for all 5 variables
+
+flights %>%
+  count(
+    cancelled,
+    diverted,
+    missing_arr_delay = is.na(arr_delay)
+  )
+#all cancelled and diverted flights have missing arrival delays.
+#the 2.07% missingness in arrival delay is entirely explained by cancellations and diversions
+
+# Number and percentage of missing values per variable
+missing_summary <- flights %>%
+  summarise(across(everything(), ~ sum(is.na(.)))) %>%
+  pivot_longer(
+    everything(),
+    names_to = "variable",
+    values_to = "missing"
+  ) %>%
+  mutate(
+    percent_missing = round(missing / nrow(flights) * 100, 2)
+  ) %>%
+  arrange(desc(percent_missing))
+
+missing_summary
+```
+
+Exploratory Analysis
+```{r}
+# Departure vs. arrival delay
+ggplot(flights,
+       aes(x = dep_delay, y = arr_delay)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(method = "lm") +
+  labs(
+    title = "Relationship Between Departure and Arrival Delays",
+    x = "Departure Delay (minutes)",
+    y = "Arrival Delay (minutes)"
+  )
+
+# Average delays by airline
+flights %>%
+  group_by(airline) %>%
+  summarise(
+    mean_dep = mean(dep_delay),
+    mean_arr = mean(arr_delay)
+  )
+
+```
+
+Correlation Matrices among variables
+```{r}
+library(corrplot)
+names(flights)
+
+numeric_data <- flights %>%
+  select(
+    dep_delay,
+    arr_delay,
+    year,
+    distance,
+    air_time,
+    taxi_out,
+    taxi_in
+  ) %>%
+  drop_na()
+
+cor_matrix <- cor(numeric_data)
+
+corrplot(cor_matrix,
+         method = "color",
+         type = "upper",
+         addCoef.col = "black")
+
+# Pearson correlation
+cor(numeric_data, use = "complete.obs",
+    method = "pearson")
+
+```
+Strong correlations between arrival delay and departure delay, as well as
+airtime and distance. 
+I also believe there may be Simpson's Paradox at play, where the variables
+may show a higher correlation when we group by Airline.
+
+## Create a subset of the dataset with the predictors of interest and create
+##some metrics 
+```{r mutate}
+
+total.flights <- nrow(flights)
+
+# Calculate busyness score for both the departing airport and arriving airport
+departure.busyness <- flights %>%
+  count(origin, name = "departures") %>%
+  mutate(dep_busyness = departures / total.flights)
+
+arrival.busyness <- flights %>%
+  count(dest, name = "arrivals") %>%
+  mutate(arr_busyness = arrivals / total.flights)
+
+flights <- flights %>%
+  left_join(departure.busyness, by = "origin") %>%
+  left_join(arrival.busyness, by = "dest")
+
+# Convert month to season, departure/arrival times to time of day
+flights <- flights %>%
+  mutate(
+    # season
+    season = case_when(
+      month %in% c(12, 1, 2) ~ "Winter",
+      month %in% c(3, 4, 5) ~ "Spring",
+      month %in% c(6, 7, 8) ~ "Summer",
+      month %in% c(9, 10, 11) ~ "Fall",
+      TRUE ~ NA_character_
+    ),
+    season = factor(season),
+
+    #Convert time of day of departure/arrival into time blocks
+    dep_tod = case_when(
+      sched_dep_time <= 700 ~ "Early Morning", # very few flights before 6, so I'm doing 7
+      sched_dep_time <= 1100 ~ "Morning", # 7 AM to 11 AM
+      sched_dep_time <= 1700 ~ "Afternoon", # 11 AM to 5 PM
+      sched_dep_time <= 2000 ~ "Evening", # 5 PM to 8 PM
+      TRUE ~ "Late Night" # 8 PM to midnight
+    ),
+    arr_tod = case_when(
+      sched_arr_time <= 700 ~ "Early Morning", # very few flights before 6, so I'm doing 7
+      sched_arr_time <= 1100 ~ "Morning", # 7 AM to 11 AM
+      sched_arr_time <= 1700 ~ "Afternoon", # 11 AM to 5 PM
+      sched_arr_time <= 2000 ~ "Evening", # 5 PM to 8 PM
+      TRUE ~ "Late Night" # 8 PM to midnight
+    ),
+    dep_tod = factor(dep_tod),
+    arr_tod = factor(arr_tod)
+  )
+
+# other cleanup
+flights <- flights %>%
+  mutate(
+    origin_state = factor(origin_state),
+    dest_state = factor(dest_state),
+    day_of_week = factor(day_of_week),
+    airline = factor(airline)
+  )
+```
+
+## Isolate top 5 airlines to lower sample size and remove effects from 
+## random, smaller airlines
+```{r get_top5_airlines}
+airlines.top5 <- flights %>%
+  group_by(airline) %>%
+  tally() %>%
+  slice_max(n, n = 5)
+
+ggplot(airlines.top5,
+       aes(x = reorder(airline, n), y = n)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Top Five Airlines by Number of Flights",
+    x = "Airline",
+    y = "Number of Flights"
+  ) +
+  theme_minimal()
+
+## Limit to top 5
+```
+
+## Remove cancelled/diverted flights
+```{r remove_cancelled_diverted}
+# very few flights cancelled or diverted
+flights <- flights %>%
+  filter(cancelled == 0, diverted == 0)
+```
+
+
+## Split the data set for evaluation
+```{r split}
+# 80-20 split
+train <- sample(nrow(flights), size = nrow(flights) * 0.8)
+test <- (1:nrow(flights))[-train]
+```
+
+## Move to after final dataset
+## [ Preliminary ] Isolate predictors and do MANOVA
+```{r}
+flights.model <- flights %>%
+  select(
+    arr_delay,
+    dep_delay,
+    airline,
+    distance,
+    arr_busyness,
+    dep_busyness,
+    season,
+    dep_tod,
+    arr_tod
+  )
+
+# test for airline effect
+flights.manova <- manova(
+  cbind(arr_delay, dep_delay) ~ airline,
+  data = flights.model,
+  subset = train
+)
+
+summary(flights.manova)
+coef(flights.manova)
+```
+
+## Evaluate model
+```{r}
+preds <- predict(flights.manova, newdata = flights.model[test, ])
+
+actual <- flights.model[test, ] %>% 
+  select(arr_delay, dep_delay) %>%
+  as.matrix(ncol = 2)
+
+abs.error <- abs(actual - preds)
+abs.error2 <- (abs(actual - preds))^2
+
+(mean.error <- apply(abs.error, 2, mean))
+(mse <- apply(abs.error2, 2, mean))
+```
+
+## Okay so how bad is it really
+```{r}
+# remove observations that have an error greater than one hundred
+abs.error.adjusted <- abs.error[abs.error[, 1] < 100 & abs.error[, 2] < 100, ]
+nrow(abs.error) - nrow(abs.error.adjusted) # removed 2728 observations
+apply(abs.error.adjusted, 2, mean) # reduction in about 7 mean minutes of error for both arr and dep
+
+# blue = arrival, red = departure
+hist(abs.error.adjusted[, 1], prob = T, ylim = c(0, 0.04), col = rgb(0, 0, 1, 0.3))
+hist(abs.error.adjusted[, 2], prob = T, add = T, col = rgb(1, 0, 0, 0.3))
+
+mean(flights$arr_delay)
+mean(flights$dep_delay)
+```
+
+It's not great. I'm just worried that the only thing we've gained from MANOVA is statistical evidence of a relationship that we can only discern because we have some 350k data points. If our model was good at predicting then we could bolster the effectively-zero p-values with evidence that the relationship that we've found is strong, and that it isn't just appearing because we have so much data. But testing this with new data doesn't seem to indicate that that's the case.
+
+##In this part we discover the R^2 value is low
+Individual models:
+```{r}
+mmlr <- lm(cbind(arr_delay, dep_delay) ~ ., data = flights.model, subset = train)
+summary(mmlr)
+```
+
+Tiny $R^2$ indicates that our models are fitting poorly even on the training data. We've detected a difference in means just because we have so much data, and this difference is miniscule. Perhaps the assumptions in generating these p-values are so violated that the tests aren't reliable at all and the results can't be trusted - that's what the simulation study is for (which I will work on this weekend.)
+
+Final Dataset
+```{r}
+# Check missing values
+missing_summary <- flights.model %>%
+  dplyr::summarise(across(everything(),
+                   ~ sum(is.na(.)))) %>%
+  pivot_longer(
+    everything(),
+    names_to = "variable",
+    values_to = "missing_count"
+  ) %>%
+  arrange(desc(missing_count))
+
+missing_summary
+
+# Check season distribution
+flights.model %>%
+  count(season)
+
+# Check departure period distribution
+flights.model %>%
+  count(dep_period)
+
+# Check airport busyness
+summary(flights.model$origin_busyness)
+summary(flights.model$dest_busyness)
+
+# Check date range
+range(flights.model$flight_date, na.rm = TRUE)
+
+# Check cancellations and diversions
+flights.model %>%
+  dplyr::summarise(
+    cancellation_rate = mean(cancelled == 1, na.rm = TRUE),
+    diversion_rate = mean(diverted == 1, na.rm = TRUE)
+  )
+
+#Check airlines is top 5 only
+flights.model %>%
+  count(airline)
+
+#Final Dataset:
+flights.model
+chris_flights <- readRDS("/Users/marisapatel/Documents/STAT632/Final Project/chris_flights.RDS")
+
+saveRDS(flights, "chris_flights.RDS")
+# readRDS("chris_flights.RDS") to read it back in
+```
+
+
+## Multivariate Multiple Regression
+First, test whether response variables are normal
+```{r}
+library(tidyverse)
+library(car)
+colnames(flights_model)
+# Set up 2x2 plotting layout
+par(mfrow = c(2, 2))
+
+
+# Arrival Delay
+hist(flights_model$arr_delay,
+     probability = TRUE,
+     main = "Arrival Delay",
+     xlab = "Arrival Delay",
+     col = "lightblue",
+     breaks = 40)
+
+curve(dnorm(x,
+            mean = mean(flights_model$arr_delay),
+            sd = sd(flights_model$arr_delay)),
+      add = TRUE, col = "red", lwd = 2)
+
+qqnorm(flights_model$arr_delay,
+       main = "Q-Q Plot: Log Arrival Delay")
+qqline(flights_model$arr_delay, col = "red", lwd = 2)
+
+
+#Departure Delay
+hist(flights_model$dep_delay,
+     probability = TRUE,
+     main = "Departure Delay",
+     xlab = "Departure Delay",
+     col = "lightgreen",
+     breaks = 40)
+
+curve(dnorm(x,
+            mean = mean(flights_model$dep_delay),
+            sd = sd(flights_model$dep_delay)),
+      add = TRUE, col = "red", lwd = 2)
+
+qqnorm(flights_model$dep_delay,
+       main = "Q-Q Plot: Log Departure Delay")
+qqline(flights_model$dep_delay, col = "red", lwd = 2)
+
+#Use Shapiro test to test a sample of the data to see if normal
+set.seed(123)
+shapiro.test(
+  sample(flights_model$arr_delay, 5000))
+
+shapiro.test(
+  sample(flights_model$dep_delay, 5000))
+#Not normally distributed
+```
+
+Assessing assumptions underlying our tests
+```{r}
+#Multivariate normality
+#do arrival and departure delays follow a bivariate normal distribution within each of the 5 airlines?
+chris_flights %>%
+  pivot_longer(
+    cols = c(arr_delay, dep_delay),
+    names_to = "Delay_Type",
+    values_to = "Delay"
+  ) %>%
+  ggplot(aes(x = Delay)) +
+  geom_histogram(binwidth = 5) +
+  facet_grid(airline ~ Delay_Type, scales = "free_y") +
+  coord_cartesian(xlim = c(-60, 200)) +
+  theme_minimal()
+
+chris_flights %>%
+  group_by(airline) %>%
+  dplyr::summarise(
+    arr_skewness = e1071::skewness(arr_delay),
+    dep_skewness = e1071::skewness(dep_delay),
+    arr_kurtosis = e1071::kurtosis(arr_delay),
+    dep_kurtosis = e1071::kurtosis(dep_delay)
+  )
+```
+
+
+
+
+```{r}
+
+#Remove rows with missing values of the important variables
+model_variables <- c(
+  "dep_delay",
+  "arr_delay",
+  "airline",
+  "season",
+  "origin_state",
+  "dest_state",
+  "dep_time_block",
+  "dep_busyness",
+  "arr_busyness",
+  "distance",
+  "sched_elapsed_time"
+)
+
+flights_model <- flights_model %>%
+  drop_na(all_of(model_variables))
+
+#Data ready for modeling:
+# Compare observations
+data.frame(
+  Dataset = c("Original", "After Cleaning"),
+  Observations = c(
+    nrow(flights_top5),
+    nrow(flights_model)
+  )
+) %>%
+  mutate(
+    Percent_Retained = round(
+      Observations / nrow(flights_top5) * 100, 2
+    )
+  )
+```
+
+Fit multivariate multiple regression
+```{r}
+# Fit multivariate multiple regression
+flight_model <- lm(
+  cbind(arr_delay, dep_delay) ~
+    airline + season + origin_state + dest_state +
+    distance + origin_busyness + dest_busyness + dep_period,
+  data = flights_model
+)
+
+# Extract residuals
+residuals_model <- residuals(flight_model)
+
+# Q-Q plots
+par(mfrow = c(1, 2))
+
+qqnorm(residuals_model[, 1],
+       main = "Q-Q Plot: Arrival Delay Residuals")
+qqline(residuals_model[, 1], col = "red")
+
+qqnorm(residuals_model[, 2],
+       main = "Q-Q Plot: Departure Delay Residuals")
+qqline(residuals_model[, 2], col = "red")
+```
+
+
+#Difference in means test(One-way MANOVA)
+```{r}
+#H0: Mean vectors for all 5 airlines are the same
+#Ha: At least one mean vector differs
+airline_manova <- manova(
+  cbind(arr_delay, dep_delay) ~ airline,
+  data = chris_flights
+)
+
+## Summary of Resuls; across the four tests
+summary(airline_manova, test = "Pillai")
+#these manova tests jointly check the regression coefficient with each predictor across both response variables
+# Pillai's Trace
+
+# Wilks' Lambda
+summary(airline_manova, test = "Wilks")
+
+# Hotelling-Lawley Trace
+summary(airline_manova, test = "Hotelling-Lawley")
+
+# Roy's Largest Root
+summary(airline_manova, test = "Roy")
+# add in the three more tests here
+```
+Since the p-value is less than the 5% significance level, we reject the null hypothesis. There is sufficient evidence to conclude that the five airlines do not all have the same joint mean departure and arrival delays.
+However, the relatively small Pillai's Trace value sugegsts limited multivariate separation among the airlines, despite the highly significant p-value. This could partly be attributed to our large sample size. 
+
+
+Pairwise multivariate mean comparisons
+This tells you which of the pairs of the one way is driving the difference
+```{r}
+#Using the pairwise two-sample Hotelling's T2 tests
+#For each pair of airlines i and j
+#H0: mui = muj
+#Ha: mui != muj
+
+airlines <- levels(chris_flights$airline)
+
+airline_pairs <- combn(airlines, 2, simplify = FALSE)
+
+airline_pairs
+
+#conducting Hotelling's T2 tests 
+airlines <- levels(chris_flights$airline)
+
+airline_pairs <- combn(airlines, 2, simplify = FALSE)
+
+pairwise_results <- map_dfr(airline_pairs, function(pair) {
+
+  group1 <- chris_flights %>%
+    filter(airline == pair[1]) %>%
+    select(arr_delay, dep_delay)
+
+  group2 <- chris_flights %>%
+    filter(airline == pair[2]) %>%
+    select(arr_delay, dep_delay)
+
+  result <- hotelling.test(group1, group2)
+
+  tibble(
+    Airline1 = pair[1],
+    Airline2 = pair[2],
+    T2 = result$stats$statistic,
+    p_value = result$pval
+  )
+})
+
+pairwise_results
+
+#adjusting the p-values using Holm's correction
+#conducting 10 separate hypothesis tests increases the risk of Type I error.
+pairwise_results <- pairwise_results %>%
+  mutate(
+    adjusted_p = p.adjust(p_value, method = "holm"),
+    significant = adjusted_p < 0.05
+  )
+
+pairwise_results
+```
+
+
+After rejecting the overall null hypothesis in the one-way MANOVA, pairwise Hotelling's T2 tests were conducted to assess differences in the mean vectors of arrival and departure delays between airlines. After applying Holm's correction for multiple comparisons, all ten pairwise comparisons remained statistically significant at the 5% significance level. Therefore, there is sufficient statistical evidence that the joint mean arrival and departure delays differ between every pair of the five airlines considered in this study.
+
