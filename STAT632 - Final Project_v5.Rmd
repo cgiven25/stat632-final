@@ -564,7 +564,7 @@ for (i in 1:S) {
   
   # shuffle
   order <- sample(n)
-  m <- manova(cbind(arr_delay[order], dep_delay[order]) ~ airline)
+  m <- manova(cbind(arr_delay, dep_delay) ~ airline[order]) s
   
   # level 0.05
   rejections <- rejections + (summary(m)$stats[1, "Pr(>F)"] <= 0.05)
