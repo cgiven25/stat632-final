@@ -8,16 +8,15 @@ output:
 number_sections: TRUE
 ---
 
-#updated research question:
 #Do major US airlines differ significantly in their joint departure and arrival delays. If so, what are the possible drivers of the delays
 
-#POSSIBLE PREDICTORS: 
-#busyness(no of flights departing from each airport)
-#origin state 
-#destination state 
-#distance traveled
-#scheduled departure time
-#season - does it affect time blocks?
+# POSSIBLE PREDICTORS: 
+## busyness(no of flights departing from each airport)
+## origin state 
+## destination state 
+## distance traveled
+## scheduled departure time
+## season - does it affect time blocks?
 
 
 ```{r setup, include=FALSE}
@@ -476,7 +475,7 @@ qqline(residuals_model[, 2], col = "red")
 As expected based on the test for normality, the Q-Q plot shows that the residuals are skewed for both responses. The normality assumption is violated.
 
 
-## Simulation Study
+# Simulation Study
 
 We know that the assumptions for MANOVA are violated in our dataset, so we will do a simulation study to see if the test we are using still provides the Type-I error guarantees from the construction of the test.
 
@@ -564,7 +563,7 @@ for (i in 1:S) {
   
   # shuffle
   order <- sample(n)
-  m <- manova(cbind(arr_delay, dep_delay) ~ airline[order]) s
+  m <- manova(cbind(arr_delay, dep_delay) ~ airline[order])
   
   # level 0.05
   rejections <- rejections + (summary(m)$stats[1, "Pr(>F)"] <= 0.05)
